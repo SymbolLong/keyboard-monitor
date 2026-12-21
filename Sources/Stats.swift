@@ -107,7 +107,20 @@ final class Stats {
             return
         }
         try exec("PRAGMA cache_size=-128; CREATE TABLE IF NOT EXISTS counts(day INTEGER, slot INTEGER, n INTEGER, PRIMARY KEY(day,slot)) WITHOUT ROWID")
+        let oldFormat = try string("SELECT 1 FROM sqlite_master WHERE name='sync_state'") == nil
+        // Old 2.0 snapshots have no marker. Recognize an unchanged copy before schema upgrades.
+        var restoredCopy = false
+        if oldFormat && path != ":memory:" {
+            let source = URL(fileURLWithPath:location)
+            let backup = source.deletingLastPathComponent().appendingPathComponent("counts-backup.sqlite")
+            if source.lastPathComponent == "counts.sqlite",
+               let info = try? backup.resourceValues(forKeys:[.isSymbolicLinkKey,.isRegularFileKey]),
+               info.isSymbolicLink == false, info.isRegularFile == true {
+                restoredCopy = FileManager.default.contentsEqual(atPath:location,andPath:backup.path)
+            }
+        }
         try exec("""
+            CREATE TABLE IF NOT EXISTS sync_state(key TEXT PRIMARY KEY,value TEXT NOT NULL) WITHOUT ROWID;
             CREATE TABLE IF NOT EXISTS installation(singleton INTEGER PRIMARY KEY CHECK(singleton=1), writer TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS origin(writer TEXT PRIMARY KEY, hardware TEXT NOT NULL) WITHOUT ROWID;
             CREATE TABLE IF NOT EXISTS peer_source(device TEXT PRIMARY KEY, writer TEXT NOT NULL) WITHOUT ROWID;
@@ -117,6 +130,9 @@ final class Stats {
                 PRIMARY KEY(device,day,slot)
             ) WITHOUT ROWID;
             """)
+        if oldFormat && (restoredCopy || URL(fileURLWithPath:path).lastPathComponent == "counts-backup.sqlite") {
+            try exec("INSERT OR IGNORE INTO sync_state VALUES ('snapshot','1')")
+        }
     }
     deinit { sqlite3_close(db) }
     private func exec(_ sql: String) throws {
@@ -217,6 +233,7 @@ final class Stats {
             let status = sqlite3_backup_step(job,-1)
             guard sqlite3_backup_finish(job) == SQLITE_OK, status == SQLITE_DONE,
                   try copy.string("PRAGMA quick_check") == "ok" else { throw Failure.storage }
+            try copy.exec("INSERT OR REPLACE INTO sync_state VALUES ('snapshot','1')")
         }
         guard rename(temp.path,backup.path) == 0 else { throw Failure.storage }
     }
@@ -257,11 +274,22 @@ final class Stats {
             let id:UUID
             if let saved = try string("SELECT writer FROM installation") {
                 guard let old = UUID(uuidString:saved), let prior = try owner(old) else { throw Failure.storage }
-                if prior == hardware {
+                let restoring = try string("SELECT value FROM sync_state WHERE key='snapshot'") != nil
+                if prior == hardware && !restoring {
+                    // Only reattach restored v1 preferences before the provisional ID
+                    // has ever been used to publish a snapshot.
+                    if let legacy, try string("SELECT value FROM sync_state WHERE key='unknownLegacy'") == "1",
+                       try string("SELECT 1 FROM peer_source WHERE writer='\(legacy.uuidString)'") == nil {
+                        try remember(legacy,hardware)
+                        try exec("UPDATE installation SET writer='\(legacy.uuidString)'; DELETE FROM sync_state WHERE key='unknownLegacy'")
+                        try exec("COMMIT")
+                        return legacy
+                    }
                     try exec("COMMIT")
                     return old
                 }
-                // A database copied to another Mac keeps the former Mac's history as a peer.
+                // Freeze the baseline before accepting any input. A later cloud snapshot
+                // updates that same series, while new input has its own writer.
                 try exec("""
                     INSERT INTO peer_source VALUES ('\(old.uuidString)','\(old.uuidString)');
                     INSERT INTO peer_counts SELECT '\(old.uuidString)',day,slot,n FROM counts;
@@ -270,9 +298,14 @@ final class Stats {
                     """)
                 id = UUID()
             } else {
-                id = try string("SELECT 1 FROM counts LIMIT 1") == nil ? UUID() : legacy ?? UUID()
+                let hasCounts = try string("SELECT 1 FROM counts LIMIT 1") != nil
+                if hasCounts && legacy == nil {
+                    try exec("INSERT OR IGNORE INTO sync_state VALUES ('unknownLegacy','1')")
+                }
+                id = hasCounts ? legacy ?? UUID() : UUID()
             }
             guard try string("SELECT 1 FROM peer_source WHERE writer='\(id.uuidString)'") == nil else { throw Failure.storage }
+            try exec("DELETE FROM sync_state WHERE key='snapshot'")
             try remember(id,hardware)
             try exec("INSERT INTO installation VALUES (1,'\(id.uuidString)')")
             try exec("COMMIT")
@@ -280,6 +313,44 @@ final class Stats {
         } catch {
             try? exec("ROLLBACK")
             throw error
+        }
+    }
+    func checkAccount(_ account:CloudAccount,authorize:Bool) throws {
+        try account.verify()
+        if let saved = try string("SELECT value FROM sync_state WHERE key='account'") {
+            guard account.matches(saved) else { throw Drive.Problem.account }
+        } else {
+            guard authorize else { throw Drive.Problem.account }
+            let encoded = try account.archive()
+            guard account.matches(encoded) else { throw Drive.Problem.account }
+            try exec("INSERT INTO sync_state VALUES ('account','\(encoded)')")
+        }
+    }
+    func markLegacyPublished() throws {
+        try exec("UPDATE sync_state SET value='published' WHERE key='unknownLegacy' AND value='1'")
+    }
+    func hasUnknownLegacy() throws -> Bool {
+        try string("SELECT value FROM sync_state WHERE key='unknownLegacy'") != nil
+    }
+    func sourceDirectories() throws -> Set<String> {
+        var stmt:OpaquePointer?
+        let sql = """
+            SELECT COALESCE(o.hardware || '_' || p.writer,p.device)
+            FROM peer_source p LEFT JOIN origin o ON o.writer=p.writer
+            WHERE EXISTS(SELECT 1 FROM peer_counts c WHERE c.device=p.device)
+            """
+        guard sqlite3_prepare_v2(db,sql,-1,&stmt,nil) == SQLITE_OK else { throw Failure.storage }
+        defer { sqlite3_finalize(stmt) }
+        var names = Set<String>()
+        while true {
+            switch sqlite3_step(stmt) {
+            case SQLITE_ROW:
+                guard let text = sqlite3_column_text(stmt,0) else { throw Failure.storage }
+                let key = String(cString:text)
+                if UUID(uuidString:key) == nil { names.insert(key) }
+            case SQLITE_DONE: return names
+            default: throw Failure.storage
+            }
         }
     }
     private var foreignSeries:String {

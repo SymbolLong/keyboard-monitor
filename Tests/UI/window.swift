@@ -58,6 +58,22 @@
         send(.mouseMoved,9)
     }
     func verifyWindow() {
+        if let mode = ProcessInfo.processInfo.environment["KM_MENU_CHECK"] {
+            DispatchQueue.main.asyncAfter(deadline:.now()+0.2) { [self] in
+                if mode == "quit" {
+                    changeView(navigation[5])
+                    precondition(!quitButton.isHidden)
+                    quitButton.performClick(nil)
+                } else {
+                    panel!.orderOut(nil)
+                    precondition(!panel!.isVisible)
+                    toggleWindow()
+                    precondition(panel!.isVisible)
+                    fputs("PASS: hidden window restored\n",stderr)
+                }
+            }
+            return
+        }
         DispatchQueue.main.asyncAfter(deadline:.now()+0.3) { [self] in
             precondition(syncBox.state == .off && devices.isHidden)
             precondition(syncBox.isHidden && loginBox.isHidden)
@@ -129,6 +145,8 @@
             if i == 2 { precondition(v.ranked == v.data.chords && v.ranked.count == 1) }
             if i == 3 { precondition(v.data.clicks == 2 && v.data[Metric.double] == 1) }
             precondition(hourPicker.isHidden == (i != 4))
+            precondition(quitButton.isHidden == (i != 5))
+            precondition(quitButton.tag == 10 && !quitButton.frame.intersects(permissionButton.frame))
             if i == 4 {
                 // AppKit insets the two- and five-segment controls by 3 and 6 points.
                 precondition(hourPicker.frame.maxX - 3 == ranges!.frame.maxX - 6)

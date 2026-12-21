@@ -28,7 +28,33 @@ func verifyCorners() {
     textPanel?.hide()
 }
 func probe() {
-    precondition(item.menu!.items.map { $0.title } == ["主界面","退出"])
+    precondition(item.menu == nil && item.button?.action == #selector(statusClick(_:)))
+    let context = exitMenu()
+    precondition(context.items.map { $0.title } == ["退出"] && context.items[0].action == #selector(quit))
+    if let mode = ProcessInfo.processInfo.environment["KM_MENU_CHECK"] {
+        DispatchQueue.main.asyncAfter(deadline:.now()+5) { fatalError("menu test timed out") }
+        if mode == "context" {
+            print("Testing context menu quit")
+            context.performActionForItem(at:0)
+            return
+        }
+        item.button!.performClick(nil)
+        DispatchQueue.main.asyncAfter(deadline:.now()+0.8) { [self] in
+            let first = child!
+            precondition(first.isRunning)
+            toggleDashboard()
+            DispatchQueue.main.asyncAfter(deadline:.now()+0.6) { [self] in
+                precondition(child == nil && writer == nil && !first.isRunning)
+                let t = stamp()
+                record(55,t.day,t.hour)
+                precondition((try! store!.read(t.day,t.day)).total == 1)
+                print("PASS: open, close, still counting. Testing settings quit")
+                setenv("KM_MENU_CHECK","quit",1)
+                toggleDashboard()
+            }
+        }
+        return
+    }
     for enabled in [false,true,false] {
         renderIcon(enabled)
         let icon = item.button!.image!
@@ -110,7 +136,7 @@ func probe() {
     measure("menu")
     verifyCorners()
     precondition(!presentation.keys && textPanel == nil)
-    show()
+    toggleDashboard()
     DispatchQueue.main.asyncAfter(deadline:.now()+2.5) { [self] in
         precondition(presentation.keys && presentation.clicks && presentation.size == 2)
         precondition(presentation.corner == .topLeft)
@@ -228,7 +254,26 @@ func probe() {
         precondition((try! store!.personal(t.day,t.day)).total == actual.total+7)
         precondition(hourly == nil && drive == nil && testDefaults.string(forKey:folderKey) == nil)
         precondition(FileManager.default.fileExists(atPath:target.path))
-        try! FileManager.default.removeItem(at:tmp)
+        // Verify a system account change cancels even a queued (not yet started) upload.
+        var token:NSObject? = "test" as NSString
+        let testAccount = try! CloudAccount { token }
+        drive = localDrive(target,account:testAccount)
+        testDefaults.set(target.path,forKey:folderKey)
+        let waiting = serialQueue("test.account")
+        waiting.isSuspended = true
+        syncQueue = waiting
+        scheduleDrive()
+        precondition(syncing && hourly?.isValid == true)
+        token = nil
+        NotificationCenter.default.post(name:.NSUbiquityIdentityDidChange,object:nil)
+        DispatchQueue.main.async { [self] in
+            precondition(syncQueue == nil && hourly == nil && drive == nil && !syncing)
+            precondition(testDefaults.string(forKey:folderKey) == nil && syncStatus == "请确认原账户")
+            waiting.isSuspended = false
+            print("PASS: account change cancelled timer and queued upload")
+            try! FileManager.default.removeItem(at:tmp)
+            NSApp.terminate(nil)
+        }
         precondition(textPanel?.isVisible == false)
         changePresentation(12)
         for style in ClickEffect.allCases {
@@ -239,6 +284,5 @@ func probe() {
             precondition(!saved.clicks && saved.effect == nil && textPanel == nil && ringPanel == nil)
         }
         measure("closed")
-        NSApp.terminate(nil)
     }
 }

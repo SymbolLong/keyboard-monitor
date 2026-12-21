@@ -25,11 +25,9 @@ final class Monitor: NSObject, NSApplicationDelegate {
         renderIcon(CGPreflightListenEventAccess())
         item.button?.imagePosition = .imageOnly
         item.button?.addTrackingArea(NSTrackingArea(rect:.zero,options:[.mouseEnteredAndExited,.activeAlways,.inVisibleRect],owner:self,userInfo:nil))
-        let menu = NSMenu()
-        for (title,selector) in [("主界面",#selector(show)),("退出",#selector(quit))] {
-            menu.addItem(withTitle:title,action:selector,keyEquivalent:"").target = self
-        }
-        item.menu = menu
+        item.button?.target = self
+        item.button?.action = #selector(statusClick(_:))
+        item.button?.sendAction(on:[.leftMouseUp,.rightMouseUp])
         do {
             let dir = try FileManager.default.url(for:.applicationSupportDirectory,in:.userDomainMask,appropriateFor:nil,create:true).appendingPathComponent("KeyboardMonitor")
             try FileManager.default.createDirectory(at:dir,withIntermediateDirectories:true,attributes:[.posixPermissions:0o700])
@@ -63,6 +61,7 @@ final class Monitor: NSObject, NSApplicationDelegate {
         return queue
     }
     private func stopDrive() {
+        NotificationCenter.default.removeObserver(self,name:.NSUbiquityIdentityDidChange,object:nil)
         hourly?.invalidate()
         hourly = nil
         drive?.cancel()
@@ -76,8 +75,21 @@ final class Monitor: NSObject, NSApplicationDelegate {
     }
     private var drive: Drive?
     private var hourly: Timer?
+    private func disconnectAccount() {
+        UserDefaults.standard.removeObject(forKey:folderKey)
+        stopDrive()
+        syncStatus = "请确认原账户"
+        refresh()
+    }
+    @objc private func accountChanged(_ note:Notification) {
+        DispatchQueue.main.async { [weak self] in
+            guard let self, let account = self.drive?.account else { return }
+            do { try account.verify() } catch { self.disconnectAccount() }
+        }
+    }
     private func scheduleDrive() {
         guard drive != nil else { return }
+        NotificationCenter.default.addObserver(self,selector:#selector(accountChanged(_:)),name:.NSUbiquityIdentityDidChange,object:nil)
         if syncQueue == nil { syncQueue = serialQueue("keyboard.drive") }
         hourly?.invalidate()
         let timer = Timer(timeInterval:3600,repeats:true) { [weak self] _ in self?.synchronize(full:false) }
@@ -93,9 +105,9 @@ final class Monitor: NSObject, NSApplicationDelegate {
     private var localOnly = false
     private let folderKey = "selectedDriveFolder"
     private var seriesID:UUID?
-    private func localDrive(_ folder:URL) -> Drive? {
+    private func localDrive(_ folder:URL,account:CloudAccount) -> Drive? {
         guard let seriesID, let hardware = Machine.hardware else { return nil }
-        return Drive(folder,hardware,seriesID)
+        return Drive(folder,hardware,seriesID,account:account)
     }
     private func restoreDrive() {
         guard let store else { return }
@@ -116,11 +128,15 @@ final class Monitor: NSObject, NSApplicationDelegate {
             } catch { issue = "设备身份保存失败"; return }
         } else { issue = "无法识别设备，同步不可用"; return }
         guard let path = defaults.string(forKey:folderKey) else { return }
+        guard let account = try? CloudAccount(), (try? store.checkAccount(account,authorize:false)) != nil else {
+            disconnectAccount()
+            return
+        }
         guard let folder = Drive.restoredFolder(path,in:cloud) else {
             UserDefaults.standard.removeObject(forKey:folderKey)
             return
         }
-        drive = localDrive(folder)
+        drive = localDrive(folder,account:account)
         scheduleDrive()
     }
     private func configureDrive() {
@@ -130,7 +146,20 @@ final class Monitor: NSObject, NSApplicationDelegate {
             refresh()
             return
         }
-        guard !preparingFolder, seriesID != nil else { refresh(); return }
+        guard !preparingFolder, seriesID != nil, let store else { refresh(); return }
+        let account:CloudAccount
+        do {
+            account = try CloudAccount()
+            try store.checkAccount(account,authorize:true)
+        } catch {
+            disconnectAccount()
+            let alert = NSAlert()
+            alert.messageText = "无法确认 iCloud 账户"
+            alert.informativeText = "请确认已登录原 iCloud 账户并开启 iCloud Drive。为避免混合不同账户的数据，本机统计库仅与首次绑定的账户同步。"
+            NSApp.activate(ignoringOtherApps:true)
+            alert.runModal()
+            return
+        }
         preparingFolder = true
         syncStatus = "处理中"
         refresh()
@@ -139,14 +168,18 @@ final class Monitor: NSObject, NSApplicationDelegate {
         let queue = serialQueue("keyboard.drive")
         syncQueue = queue
         queue.addOperation {
-            let result = Result { try Drive.prepareFolder(in:cloud) }
+            let result = Result {
+                try account.verify()
+                return try Drive.prepareFolder(in:cloud)
+            }
             DispatchQueue.main.async { [weak self] in
                 guard let self, self.syncQueue === queue else { return }
+                do { try account.verify() } catch { self.disconnectAccount(); return }
                 self.preparingFolder = false
                 self.syncStatus = ""
                 switch result {
                 case .success(let folder):
-                    guard let selected = self.localDrive(folder) else { self.stopDrive(); self.refresh(); return }
+                    guard let selected = self.localDrive(folder,account:account) else { self.stopDrive(); self.refresh(); return }
                     UserDefaults.standard.set(folder.path,forKey:self.folderKey)
                     self.drive = selected
                     self.scheduleDrive()
@@ -192,9 +225,11 @@ final class Monitor: NSObject, NSApplicationDelegate {
                     let time = stamp()
                     let minute = Calendar.current.component(.minute, from:Date())
                     switch drive.warning {
+                    case .account: self.disconnectAccount(); return
+                    case .ambiguous: self.syncStatus = "旧库归属待确认"
                     case .shared: self.syncStatus = "目录已共享"
                     case .conflict: self.syncStatus = "文件冲突"
-                    case .missing: self.syncStatus = "保留历史"
+                    case .missing: self.syncStatus = "来源缺失"
                     case .downloading: self.syncStatus = "下载中"
                     case .invalid: self.syncStatus = "文件异常"
                     case .unavailable: self.syncStatus = "等待重试"
@@ -202,6 +237,7 @@ final class Monitor: NSObject, NSApplicationDelegate {
                     }
                 case .failure(let error):
                     switch error {
+                    case Drive.Problem.account: self.disconnectAccount(); return
                     case is Stats.Failure: self.syncStatus = "数据库异常"
                     case Drive.Problem.downloading: self.syncStatus = "下载中"
                     case Drive.Problem.shared: self.syncStatus = "目录已共享"
@@ -328,6 +364,30 @@ final class Monitor: NSObject, NSApplicationDelegate {
     func applicationShouldHandleReopen(_ sender:NSApplication, hasVisibleWindows flag:Bool) -> Bool {
         show()
         return true
+    }
+    private func exitMenu() -> NSMenu {
+        let menu = NSMenu()
+        menu.addItem(withTitle:"退出",action:#selector(quit),keyEquivalent:"").target = self
+        return menu
+    }
+    @objc private func statusClick(_ button:NSStatusBarButton) {
+        let event = NSApp.currentEvent
+        if event?.type == .rightMouseUp || (event?.type == .leftMouseUp && event?.modifierFlags.contains(.control) == true) {
+            let origin = NSPoint(x:0,y:button.isFlipped ? button.bounds.maxY : 0)
+            exitMenu().popUp(positioning:nil,at:origin,in:button)
+        } else {
+            toggleDashboard()
+        }
+    }
+    private func toggleDashboard() {
+        guard let child, child.isRunning, let pipe = child.standardInput as? Pipe else {
+            show()
+            return
+        }
+        // The dashboard knows whether its window is minimized or hidden.
+        writer?.addOperation {
+            try? pipe.fileHandleForWriting.write(contentsOf:Data("toggle\n".utf8))
+        }
     }
     @objc func quit() { NSApp.terminate(nil) }
     func applicationShouldTerminate(_ sender:NSApplication) -> NSApplication.TerminateReply {
@@ -609,6 +669,7 @@ final class Monitor: NSObject, NSApplicationDelegate {
                     case 6: self.login(); self.refresh()
                     case 7: self.configureDrive()
                     case 8,9: self.localOnly = byte == 9; self.refresh()
+                    case 10: self.quit(); return
                     case 11: self.synchronize()
                     case 12...33: self.changePresentation(byte)
                     default: break
@@ -664,6 +725,7 @@ final class Dashboard: NSObject, NSApplicationDelegate, NSWindowDelegate {
         board?.fullSize = full
     }
     private let loginBox = SettingToggle("登录时自动启动")
+    private let quitButton = NSButton(title:"退出",target:nil,action:nil)
     private let permissionButton = NSButton(title:"前往授权",target:nil,action:nil)
     private weak var ranges: NSSegmentedControl?
     private var hasPeer = false
@@ -700,6 +762,8 @@ final class Dashboard: NSObject, NSApplicationDelegate, NSWindowDelegate {
             options.append(item)
             control(item,tag,x,y,width)
         }
+        control(quitButton,10,550,17,80)
+        quitButton.toolTip = "退出 Keyboard Monitor 并停止统计"
         control(effects,29,150,262,462)
         effects.selectedSegment = 0
         effects.font = .systemFont(ofSize:13)
@@ -738,8 +802,9 @@ final class Dashboard: NSObject, NSApplicationDelegate, NSWindowDelegate {
         loginBox.isHidden = !settings
         keyboardLayout.isHidden = !settings
         syncBox.isHidden = !settings
-        driveLabel.isHidden = !settings || !syncEnabled
+        driveLabel.isHidden = !settings || driveLabel.stringValue.isEmpty
         syncNow.isHidden = !settings || !syncEnabled
+        quitButton.isHidden = !settings
         permissionButton.isHidden = !settings || authorized
         let status = board?.state ?? ""
         panel?.title = status.isEmpty || settings ? "Keyboard Monitor" : "Keyboard Monitor · " + status
@@ -754,6 +819,13 @@ final class Dashboard: NSObject, NSApplicationDelegate, NSWindowDelegate {
         input = source
         source.resume()
     }
+    private func toggleWindow() {
+        if let panel, panel.isVisible && !panel.isMiniaturized && !NSApp.isHidden {
+            panel.close()
+        } else {
+            show()
+        }
+    }
     private func readSnapshots() {
         let bytes = FileHandle.standardInput.availableData
         guard !bytes.isEmpty else {
@@ -766,6 +838,10 @@ final class Dashboard: NSObject, NSApplicationDelegate, NSWindowDelegate {
         while let end = buffer.firstIndex(of:10) {
             let line = buffer[..<end]
             buffer.removeSubrange(...end)
+            if line.elementsEqual("toggle".utf8) {
+                toggleWindow()
+                continue
+            }
             guard let snapshot = try? JSONDecoder().decode(Snapshot.self,from:line),
                   snapshot.counts.keys.count == 256, snapshot.counts.hours.count == 24 else { continue }
             let config = snapshot.presentation
@@ -786,6 +862,12 @@ final class Dashboard: NSObject, NSApplicationDelegate, NSWindowDelegate {
             self.syncBox.isEnabled = snapshot.syncAvailable && (snapshot.syncEnabled || snapshot.syncStatus != "处理中")
             self.syncNow.isEnabled = snapshot.syncStatus != "处理中"
             self.driveLabel.stringValue = snapshot.syncStatus
+            switch snapshot.syncStatus {
+            case "旧库归属待确认": driveLabel.toolTip = "已停止交换。请恢复旧版偏好设置并重启，或核实旧目录归属后再同步。"
+            case "请确认原账户": driveLabel.toolTip = "无法确认原同步授权。请登录原账户后手动开启同步。"
+            case "来源缺失": driveLabel.toolTip = "同步来源缺失，已保留本地历史。请检查其他设备及 iCloud 文件。"
+            default: driveLabel.toolTip = "时间仅表示本机处理完成，跨设备传输由 iCloud 负责。"
+            }
             self.authorized = snapshot.authorized
             self.loginBox.state = snapshot.loginEnabled ? .on : .off
             self.loginBox.title = snapshot.needsApproval ? "登录时自动启动（需批准）" : "登录时自动启动"
@@ -872,7 +954,7 @@ final class Dashboard: NSObject, NSApplicationDelegate, NSWindowDelegate {
             permissionButton.target = self
             permissionButton.action = #selector(requestPermission)
             permissionButton.controlSize = .small
-            permissionButton.frame = NSRect(x:545,y:17,width:85,height:27)
+            permissionButton.frame = NSRect(x:456,y:17,width:94,height:30)
             permissionButton.isHidden = true
             view.addSubview(permissionButton)
             loginBox.target = self

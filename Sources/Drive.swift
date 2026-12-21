@@ -19,6 +19,28 @@ extension Counts {
     }
 }
 
+// Compare the opaque system token by equality. Its archive stays in the local database.
+struct CloudAccount {
+    private let token:NSObject
+    private let current:() -> NSObject?
+    init(_ current:@escaping () -> NSObject? = { FileManager.default.ubiquityIdentityToken as? NSObject }) throws {
+        guard let token = current() else { throw Drive.Problem.account }
+        self.token = token
+        self.current = current
+    }
+    func verify() throws {
+        guard let live = current(), token.isEqual(live) else { throw Drive.Problem.account }
+    }
+    func archive() throws -> String {
+        try NSKeyedArchiver.archivedData(withRootObject:token,requiringSecureCoding:true).base64EncodedString()
+    }
+    func matches(_ saved:String) -> Bool {
+        guard let data = Data(base64Encoded:saved),
+              let prior = try? NSKeyedUnarchiver.unarchivedObject(ofClasses:[type(of:token)],from:data) as? NSObject else { return false }
+        return token.isEqual(prior)
+    }
+}
+
 // Only the serial sync queue touches this instance. Each file is a complete day.
 final class Drive {
     private static func ensurePrivate(_ url: URL) throws {
@@ -76,23 +98,26 @@ final class Drive {
         let owner: UUID
         let records: [Int:Record]
     }
-    enum Problem: Error { case unavailable, invalid, conflict, downloading, missing, shared }
+    enum Problem: Error { case unavailable, invalid, conflict, downloading, missing, shared, ambiguous, account }
     let root: URL
     let device: String
     private let writer: UUID
+    let account:CloudAccount?
     // Stop at file boundaries. Never interrupt an atomic replacement in progress.
     private let lock = NSLock()
     private var cancelled = false
     func cancel() { lock.withLock { cancelled = true } }
     func checkCancellation() throws {
         if lock.withLock({ cancelled }) { throw CancellationError() }
+        try account?.verify()
     }
     private let fm = FileManager.default
     private let encoder = JSONEncoder()
     private let decoder = JSONDecoder()
     private(set) var warning: Problem?
 
-    init(_ root: URL,_ device: String,_ writer:UUID = UUID()) {
+    init(_ root: URL,_ device: String,_ writer:UUID = UUID(),account:CloudAccount? = nil) {
+        self.account = account
         self.root = root
         self.device = device
         self.writer = writer
@@ -167,6 +192,7 @@ final class Drive {
 
     func synchronize(_ db:Stats,full:Bool = true,now:Date = Date()) throws {
         try checkCancellation()
+        if let account { try db.checkAccount(account,authorize:false) }
         let today = stamp(now).day
         let audit = full || checkedDay != today
         checkedDay = nil
@@ -185,6 +211,7 @@ final class Drive {
         try checkCancellation()
         do { try work() }
         catch is CancellationError { throw CancellationError() }
+        catch Problem.account { throw Problem.account }
         catch let error as Stats.Failure { throw error }
         catch { if warning == nil { warning = error as? Problem ?? .invalid } }
     }
@@ -196,7 +223,17 @@ final class Drive {
         try checkCancellation()
         guard Machine.valid(device) || Machine.legacyPeer(device) != nil else { throw Problem.unavailable }
         try verifyDirectory(root)
+        let entries = try fm.contentsOfDirectory(at:root,includingPropertiesForKeys:nil)
+        let unverified = try db.hasUnknownLegacy()
+        if unverified, entries.contains(where:{
+            Machine.legacyPeer($0.lastPathComponent) != nil
+        }) {
+            warning = .ambiguous
+            return
+        }
+        if unverified { try db.markLegacyPublished() }
         let mine = root.appendingPathComponent(directory)
+        try checkCancellation()
         if !fm.fileExists(atPath:mine.path) { try fm.createDirectory(at:mine,withIntermediateDirectories:false) }
         try verifyDirectory(mine)
         for day in days {
@@ -207,7 +244,6 @@ final class Drive {
                 try publish(row,mine.appendingPathComponent(name(day)))
             }
         }
-        let entries = try fm.contentsOfDirectory(at:root,includingPropertiesForKeys:nil)
         var seen = Set<String>()
         for dir in entries where dir.lastPathComponent != directory {
             let key = dir.lastPathComponent
@@ -245,7 +281,7 @@ final class Drive {
                 if !missing.isEmpty && warning == nil { warning = .missing }
             }
         }
-        if !known.isSubset(of:seen) && warning == nil { warning = .missing }
+        if warning == nil, try !db.sourceDirectories().isSubset(of:seen) { warning = .missing }
         known = seen
     }
     private func importFile(_ file:URL,source:String,expected:UUID?,db:Stats,missing:inout Set<Int>) throws {

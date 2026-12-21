@@ -370,3 +370,84 @@ do {
     fatalError("accepted oversized cache")
 } catch Drive.Problem.invalid {}
 print("PASS: single monitor, restricted restore path, bounded cache")
+
+// A legacy database without preferences cannot safely claim a cloud writer.
+let uncertain = try Stats(":memory:")
+for _ in 0..<10 { uncertain.hit(12,day,20) }
+try uncertain.flush()
+let uncertainDrive = Drive(mixed,hardware[0],try uncertain.bind(hardware[0]))
+try uncertainDrive.synchronize(uncertain)
+let uncertainTotal = try uncertain.personal(day,day)
+assert(uncertainTotal.total == 10 && uncertainDrive.warning != nil)
+assert(!FileManager.default.fileExists(atPath:mixed.appendingPathComponent(uncertainDrive.directory).path))
+
+let recoveredLegacy = try uncertain.bind(hardware[0],legacy:id)
+assert(recoveredLegacy == id)
+let reattached = Drive(mixed,hardware[0],recoveredLegacy)
+try reattached.synchronize(uncertain)
+let repairedTotal = try uncertain.personal(day,day)
+assert(repairedTotal.total == 10 && reattached.warning == nil)
+let recoveryDir = dir.appendingPathComponent("restore")
+try FileManager.default.createDirectory(at:recoveryDir,withIntermediateDirectories:false)
+let recoveryCloud = try Drive.prepareFolder(in:recoveryDir)
+let primary = try Stats(recoveryDir.appendingPathComponent("counts.sqlite").path)
+let primaryDrive = Drive(recoveryCloud,hardware[0],try primary.bind(hardware[0]))
+for _ in 0..<10 { primary.hit(1,day,9) }
+try primary.flush()
+try primary.backupIfNeeded()
+for _ in 0..<3 { primary.hit(1,day+1,9) }
+try primary.flush()
+try primaryDrive.synchronize(primary)
+let recoveryDB = try Stats(recoveryDir.appendingPathComponent("counts-backup.sqlite").path)
+let recovery = Drive(recoveryCloud,hardware[0],try recoveryDB.bind(hardware[0]))
+assert(primaryDrive.directory != recovery.directory)
+for _ in 0..<4 { recoveryDB.hit(1,day+1,9) }
+try recoveryDB.flush()
+for _ in 0..<2 { try recovery.synchronize(recoveryDB) }
+let allRestored = try recoveryDB.personal(day,day+1,localOnly:true)
+assert(allRestored.total == 17 && recovery.warning == nil)
+let separate = try Stats(":memory:")
+let watcher = try separate.bind(hardware[1])
+let observing = Drive(recoveryCloud,hardware[1],watcher)
+try observing.synchronize(separate)
+let across = try separate.personal(day,day+1)
+assert(across.total == 17)
+let src = recoveryCloud.appendingPathComponent(primaryDrive.directory)
+let away = recoveryDir.appendingPathComponent("offline")
+try FileManager.default.moveItem(at:src,to:away)
+for _ in 0..<2 {
+    let restartedDrive = Drive(recoveryCloud,hardware[1],watcher)
+    try restartedDrive.synchronize(separate)
+    guard case .missing = restartedDrive.warning else { fatalError("missing source forgotten") }
+}
+try FileManager.default.moveItem(at:away,to:src)
+try observing.synchronize(separate)
+assert(observing.warning == nil)
+print("PASS: ambiguous upgrade, recovery before first sync, persistent missing sources")
+// Neither an account switch nor an unavailable token may enter a different cloud root.
+var simulatedToken:NSObject? = "first" as NSString
+let accountDB = try Stats(":memory:")
+let accountID = try accountDB.bind(hardware[0])
+let accountRoot = try Drive.prepareFolder(in:privateRoot)
+let firstAccount = try CloudAccount { simulatedToken }
+do {
+    try accountDB.checkAccount(firstAccount,authorize:false)
+    fatalError("resumed unbound account")
+} catch Drive.Problem.account {}
+try accountDB.checkAccount(firstAccount,authorize:true)
+try accountDB.checkAccount(CloudAccount { "first" as NSString },authorize:false)
+let boundDrive = Drive(accountRoot,hardware[0],accountID,account:firstAccount)
+simulatedToken = "second" as NSString
+do {
+    try accountDB.checkAccount(CloudAccount { simulatedToken },authorize:true)
+    fatalError("switched account")
+} catch Drive.Problem.account {}
+for token:NSObject? in ["second" as NSString,nil] {
+    simulatedToken = token
+    do { try boundDrive.synchronize(accountDB); fatalError("unexpected account") }
+    catch Drive.Problem.account {}
+}
+assert(!FileManager.default.fileExists(atPath:accountRoot.appendingPathComponent(boundDrive.directory).path))
+simulatedToken = "first" as NSString
+try boundDrive.synchronize(accountDB)
+print("PASS: unbound, changed, missing and restored cloud identity")

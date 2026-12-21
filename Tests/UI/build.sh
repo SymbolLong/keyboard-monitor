@@ -1,6 +1,6 @@
 set -eu
 mkdir -p build/probe
-sed -e '/let picker = NSOpenPanel()/,/if picker.runModal()/c\
+sed -e 's/try CloudAccount()/try CloudAccount { "test" as NSString }/g' -e 's/try? CloudAccount()/try? CloudAccount({ "test" as NSString })/g' -e '/let picker = NSOpenPanel()/,/if picker.runModal()/c\
             let picker = (urls:[URL(fileURLWithPath:"/System/Library/CoreServices/Finder.app")], accepted:true)\
             if picker.accepted {
 ' -e '/try secureDirectory(dir)/d' -e '/monitorLock = try Stats.acquireMonitorLock/d' -e 's@FileManager.default.homeDirectoryForCurrentUser@URL(fileURLWithPath:self.store!.path).deletingLastPathComponent()@' -e 's/UserDefaults.standard/testDefaults/g' -e '/^        restoreDrive()$/d' -e 's/renderIcon(CGPreflightListenEventAccess())/renderIcon(false)/' -e '/private var panel:/r Tests/UI/window.swift' -e '/panel = w/a\
