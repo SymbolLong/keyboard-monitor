@@ -11,6 +11,6 @@ $(BIN): $(wildcard Sources/*.swift) Info.plist Makefile $(wildcard .bundle-id)
 	strip -x $@
 test:
 	mkdir -p build
-	$(SWIFT) Sources/Stats.swift Sources/Drive.swift Tests/main.swift -o build/tests
+	$(SWIFT) -D TESTING Sources/Stats.swift Sources/Drive.swift Tests/main.swift -o build/tests
 	build/tests
 .PHONY: test all
