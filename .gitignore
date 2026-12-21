@@ -1,0 +1,34 @@
+# Build outputs and UI previews
+/build/
+.DS_Store
+__pycache__/
+*.pyc
+*.app/
+*.dSYM/
+
+# Local signing materials
+*.p12
+*.pfx
+*.pem
+*.key
+*.cer
+*.crt
+*.keychain*
+*.mobileprovision
+*.provisionprofile
+
+# Private statistics and sync data
+*.sqlite*
+*.db
+*.db-*
+*.json
+/M1/
+/M4/
+.env
+.env.*
+
+# Local planning notes
+/docs/superpowers/
+
+# Machine-specific bundle identifier
+/.bundle-id

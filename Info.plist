@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+<key>CFBundleExecutable</key><string>KeyboardMonitor</string>
+<key>CFBundleIdentifier</key><string>local.keyboardmonitor.KeyboardMonitor</string>
+<key>CFBundleName</key><string>KeyboardMonitor</string>
+<key>CFBundlePackageType</key><string>APPL</string>
+<key>CFBundleShortVersionString</key><string>1.0</string>
+<key>CFBundleVersion</key><string>1</string>
+<key>LSMinimumSystemVersion</key><string>15.0</string>
+<key>LSUIElement</key><true/>
+<key>NSInputMonitoringUsageDescription</key><string>本机统计各键次数与小时总量，不记录文字或按键顺序。</string>
+</dict></plist>
