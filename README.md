@@ -55,6 +55,14 @@ macOS 15+ · Apple M 系列 · DMG 约 189 KiB · [MIT 开源](LICENSE) · 首�
 
 请使用模拟数据复现问题。不要上传真实统计库、iCloud 快照、设备序列号、签名证书、私钥或包含敏感输入的截图。
 
+## 自愿赞赏
+
+如果 Keyboard Monitor 对你有帮助，欢迎点个 Star，或请我喝杯咖啡，支持后续维护。赞赏完全自愿，所有功能均可免费使用。
+
+| 微信赞赏 | 支付宝赞赏 |
+| :---: | :---: |
+| <img src="docs/images/donate/wechat.png" alt="微信赞赏码" width="200" /> | <img src="docs/images/donate/alipay.png" alt="支付宝赞赏码" width="200" /> |
+
 ## 从源码构建
 
 需要 Xcode 命令行工具。首次创建签名需要 Python 3 和 `cryptography`。已有本项目签名时跳过证书创建，直接执行 `make`。
